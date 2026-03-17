@@ -1,0 +1,60 @@
+# ──────────────────────────────────────────────────────────
+# Tux Talks — .gitignore
+# ──────────────────────────────────────────────────────────
+
+# ── SENSITIVE — NEVER COMMIT ──────────────────────────────
+.env
+data/servers.json
+data/*.json
+
+# ── Python ────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.so
+*.egg
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# ── Virtual environments ──────────────────────────────────
+.venv/
+venv/
+env/
+ENV/
+
+# ── Databases ─────────────────────────────────────────────
+*.db
+*.sqlite
+*.sqlite3
+
+# ── OS artifacts ──────────────────────────────────────────
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ── Editor / IDE ──────────────────────────────────────────
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.project
+.classpath
+.settings/
+
+# ── Logs ──────────────────────────────────────────────────
+*.log
+logs/
+
+# ── Testing ───────────────────────────────────────────────
+.pytest_cache/
+.coverage
+htmlcov/
+.tox/
+
+# ── Flask ─────────────────────────────────────────────────
+instance/
+flask_session/

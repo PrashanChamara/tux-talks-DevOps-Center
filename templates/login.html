@@ -1,0 +1,214 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Tux Talks — Login</title>
+
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          colors: {
+            'brand': { DEFAULT: '#6366f1', light: '#818cf8', dark: '#4f46e5' },
+          },
+          animation: {
+            'fade-in':  'fadeIn .3s ease',
+            'slide-up': 'slideUp .35s ease',
+          },
+          keyframes: {
+            fadeIn:  { from: { opacity: 0 }, to: { opacity: 1 } },
+            slideUp: { from: { opacity: 0, transform: 'translateY(20px)' }, to: { opacity: 1, transform: 'translateY(0)' } },
+          },
+        }
+      }
+    }
+  </script>
+  <script src="https://unpkg.com/lucide@latest/dist/umd/lucide.min.js"></script>
+  <link rel="stylesheet" href="/static/css/custom.css" />
+
+  <style>
+    body { background: #0a0d14; }
+    .login-card {
+      background: rgba(255,255,255,0.04);
+      backdrop-filter: blur(20px);
+      -webkit-backdrop-filter: blur(20px);
+      border: 1px solid rgba(255,255,255,0.08);
+      border-radius: 1.25rem;
+    }
+    .login-input {
+      width: 100%;
+      background: rgba(255,255,255,0.05);
+      border: 1px solid rgba(255,255,255,0.1);
+      border-radius: 0.625rem;
+      padding: 0.625rem 2.5rem 0.625rem 0.875rem;
+      color: #e2e8f0;
+      font-size: 0.875rem;
+      outline: none;
+      transition: border-color .2s, background .2s;
+    }
+    .login-input:focus {
+      border-color: rgba(99,102,241,0.5);
+      background: rgba(255,255,255,0.07);
+    }
+    .login-input::placeholder { color: #475569; }
+    .login-btn {
+      width: 100%;
+      padding: 0.625rem;
+      background: #6366f1;
+      border-radius: 0.75rem;
+      color: white;
+      font-weight: 600;
+      font-size: 0.875rem;
+      transition: background .2s, box-shadow .2s;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 0.5rem;
+      cursor: pointer;
+      border: none;
+    }
+    .login-btn:hover { background: #4f46e5; box-shadow: 0 4px 16px rgba(99,102,241,0.35); }
+    .login-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+    .toast-login {
+      position: fixed;
+      bottom: 1.5rem;
+      left: 50%;
+      transform: translateX(-50%);
+      background: rgba(239,68,68,0.15);
+      border: 1px solid rgba(239,68,68,0.3);
+      color: #fca5a5;
+      border-radius: 0.75rem;
+      padding: 0.625rem 1.25rem;
+      font-size: 0.75rem;
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      z-index: 50;
+      animation: fadeIn .2s ease;
+    }
+  </style>
+</head>
+
+<body class="min-h-screen flex items-center justify-center antialiased font-sans">
+
+  <!-- Ambient glow blobs -->
+  <div aria-hidden="true" class="pointer-events-none fixed inset-0 overflow-hidden">
+    <div class="glow-blob glow-blob--purple"></div>
+    <div class="glow-blob glow-blob--blue"></div>
+  </div>
+
+  <!-- Login card -->
+  <div class="relative z-10 w-full max-w-sm px-4 animate-slide-up">
+    <div class="login-card p-8">
+
+      <!-- Logo -->
+      <div class="flex flex-col items-center mb-8">
+        <div class="w-14 h-14 rounded-2xl bg-brand flex items-center justify-center shadow-xl shadow-brand/30 mb-4">
+          <i data-lucide="terminal" class="w-7 h-7 text-white"></i>
+        </div>
+        <h1 class="text-xl font-bold text-white">Tux Talks</h1>
+        <p class="text-xs text-slate-500 mt-1 tracking-widest uppercase">DevOps Control Center</p>
+      </div>
+
+      <!-- Form -->
+      <form id="login-form" novalidate>
+        <label class="block text-xs font-medium text-slate-400 mb-1.5">Master Password</label>
+        <div class="relative mb-5">
+          <input
+            id="password-input"
+            type="password"
+            class="login-input pr-10"
+            placeholder="Enter your password"
+            autocomplete="current-password"
+            autofocus
+          />
+          <button type="button" id="toggle-pw"
+            class="absolute right-3 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-300 transition-colors">
+            <i data-lucide="eye" class="w-4 h-4"></i>
+          </button>
+        </div>
+
+        <button type="submit" id="login-btn" class="login-btn">
+          <span id="login-btn-text">Login</span>
+          <i data-lucide="loader-2" id="login-spinner" class="w-4 h-4 animate-spin hidden"></i>
+        </button>
+      </form>
+
+      <p class="text-center text-[11px] text-slate-600 mt-6">
+        Single-tenant — all credentials are AES-256 encrypted.
+      </p>
+    </div>
+  </div>
+
+  <script>
+    lucide.createIcons();
+
+    const form    = document.getElementById('login-form');
+    const pwInput = document.getElementById('password-input');
+    const btn     = document.getElementById('login-btn');
+    const btnText = document.getElementById('login-btn-text');
+    const spinner = document.getElementById('login-spinner');
+    const togglePw = document.getElementById('toggle-pw');
+
+    togglePw.addEventListener('click', () => {
+      const isPass = pwInput.type === 'password';
+      pwInput.type = isPass ? 'text' : 'password';
+      togglePw.innerHTML = isPass
+        ? '<i data-lucide="eye-off" class="w-4 h-4"></i>'
+        : '<i data-lucide="eye" class="w-4 h-4"></i>';
+      lucide.createIcons({ nodes: [togglePw] });
+    });
+
+    function showError(msg) {
+      document.querySelectorAll('.toast-login').forEach(t => t.remove());
+      const el = document.createElement('div');
+      el.className = 'toast-login';
+      el.innerHTML = `<i data-lucide="alert-circle" class="w-3.5 h-3.5 shrink-0"></i><span>${msg}</span>`;
+      document.body.appendChild(el);
+      lucide.createIcons({ nodes: [el] });
+      setTimeout(() => el.remove(), 3500);
+    }
+
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const password = pwInput.value;
+      if (!password) { showError('Please enter your password.'); return; }
+
+      btn.disabled = true;
+      btnText.classList.add('hidden');
+      spinner.classList.remove('hidden');
+
+      try {
+        const res  = await fetch('/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ password }),
+        });
+        const data = await res.json();
+        if (data.success) {
+          window.location.href = '/';
+        } else {
+          showError(data.message || 'Incorrect password.');
+          btn.disabled = false;
+          btnText.classList.remove('hidden');
+          spinner.classList.add('hidden');
+          pwInput.value = '';
+          pwInput.focus();
+        }
+      } catch (err) {
+        showError('Network error — could not reach the server.');
+        btn.disabled = false;
+        btnText.classList.remove('hidden');
+        spinner.classList.add('hidden');
+      }
+    });
+
+    pwInput.addEventListener('keydown', e => {
+      if (e.key === 'Enter') form.dispatchEvent(new Event('submit'));
+    });
+  </script>
+</body>
+</html>
