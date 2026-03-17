@@ -23,18 +23,18 @@ no agents, no bloat, just SSH.
 <table>
   <tr>
     <td><img src="screenshots/dashboard.png" alt="Dashboard" /></td>
-    <td><img src="screenshots/docker.png" alt="Docker Manager" /></td>
+    <td><img src="screenshots/stats.png" alt="Server Stats" /></td>
   </tr>
   <tr>
     <td align="center"><em>Dashboard — Live Server Overview</em></td>
-    <td align="center"><em>Docker Container Management</em></td>
+    <td align="center"><em>View Server Stats</em></td>
   </tr>
   <tr>
-    <td><img src="screenshots/firewall.png" alt="Firewall Manager" /></td>
+    <td><img src="screenshots/cron.png" alt="GUI Cron" /></td>
     <td><img src="screenshots/maintenance.png" alt="Maintenance Suite" /></td>
   </tr>
   <tr>
-    <td align="center"><em>UFW Firewall Manager</em></td>
+    <td align="center"><em>Cron Job Creating</em></td>
     <td align="center"><em>Maintenance & Security Suite</em></td>
   </tr>
 </table>
