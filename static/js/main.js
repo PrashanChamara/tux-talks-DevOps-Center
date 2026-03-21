@@ -59,6 +59,12 @@ let pendingMaintAction   = null;   // { type, payload }
 // Last-clicked server (for sidebar nav shortcuts)
 let lastActiveServerId   = null;
 
+// CSRF token — fetched once on load, included in all state-changing requests
+let _csrfToken = null;
+
+// Sudo password — cached in memory for the session, sent as X-Sudo-Password header
+let _sudoPassword = null;
+
 // ─────────────────────────────────────────
 // Shared port labels
 // ─────────────────────────────────────────
@@ -97,19 +103,36 @@ function toast(msg, type = 'info') {
 // ─────────────────────────────────────────
 // API wrapper
 // ─────────────────────────────────────────
-async function apiFetch(url, options = {}) {
+async function apiFetch(url, options = {}, _sudoRetried = false) {
   // Catch both network failures (fetch throws) and JSON parse errors
   // (Flask returned an HTML error page instead of JSON).
   // Every caller can safely destructure { ok, data } without its own try/catch,
   // so spinners and disabled states are always restored even when the server is down.
   try {
-    const res  = await fetch(url, {
-      headers: { 'Content-Type': 'application/json', ...options.headers },
+    // Attach CSRF token to all state-changing requests
+    const method = (options.method || 'GET').toUpperCase();
+    const extraHeaders = {};
+    if (_csrfToken && method !== 'GET') {
+      extraHeaders['X-CSRF-Token'] = _csrfToken;
+    }
+    if (_sudoPassword) {
+      extraHeaders['X-Sudo-Password'] = _sudoPassword;
+    }
+    const res = await fetch(url, {
+      headers: { 'Content-Type': 'application/json', ...extraHeaders, ...options.headers },
       ...options,
     });
     let data = {};
     try { data = await res.json(); } catch (_) {
       data = { message: `Server returned an unexpected response (HTTP ${res.status}).` };
+    }
+    // Auto-handle sudo password prompt — show modal and retry once
+    if (data.sudo_required && !_sudoRetried) {
+      const pw = await _promptSudo(!!_sudoPassword); // pass true if this is a retry (wrong pw)
+      if (pw !== null) {
+        _sudoPassword = pw;
+        return apiFetch(url, options, true);
+      }
     }
     return { ok: res.ok, status: res.status, data };
   } catch (err) {
@@ -118,6 +141,53 @@ async function apiFetch(url, options = {}) {
       data: { message: 'Network error — check that the Tux Talks server is running.' },
     };
   }
+}
+
+// ─────────────────────────────────────────
+// Sudo password prompt
+// ─────────────────────────────────────────
+function _promptSudo(showError = false) {
+  return new Promise(resolve => {
+    const modal  = $('#sudo-modal');
+    const input  = $('#sudo-pw-input');
+    const errMsg = $('#sudo-error-msg');
+    input.value  = '';
+    showError ? errMsg.classList.remove('hidden') : errMsg.classList.add('hidden');
+    modal.classList.remove('hidden');
+    setTimeout(() => input.focus(), 50);
+
+    function submit() {
+      const pw = input.value.trim();
+      modal.classList.add('hidden');
+      cleanup();
+      resolve(pw || null);
+    }
+    function cancel() {
+      modal.classList.add('hidden');
+      cleanup();
+      resolve(null);
+    }
+    function onKey(e) {
+      if (e.key === 'Enter')  submit();
+      if (e.key === 'Escape') cancel();
+    }
+    function cleanup() {
+      $('#sudo-submit-btn').removeEventListener('click', submit);
+      $('#sudo-cancel-btn').removeEventListener('click', cancel);
+      document.removeEventListener('keydown', onKey);
+    }
+    $('#sudo-submit-btn').addEventListener('click', submit);
+    $('#sudo-cancel-btn').addEventListener('click', cancel);
+    document.addEventListener('keydown', onKey);
+  });
+}
+
+async function _initCsrf() {
+  try {
+    const res  = await fetch('/api/csrf-token');
+    const data = await res.json();
+    if (data.token) _csrfToken = data.token;
+  } catch (_) { /* non-fatal — requests without CSRF will return 403 */ }
 }
 
 // ─────────────────────────────────────────
@@ -215,8 +285,11 @@ function renderServers(servers) {
     const card   = document.createElement('div');
     card.className = `server-card server-card--${status} animate-fade-in`;
     card.dataset.id = server.id;
+    const notesHtml = server.notes
+      ? `<p class="text-[11px] text-slate-500 mt-1.5 line-clamp-2 leading-relaxed italic">${escHtml(server.notes)}</p>`
+      : '';
     card.innerHTML = `
-      <div class="flex items-start justify-between gap-2 mb-3">
+      <div class="flex items-start justify-between gap-2 mb-2">
         <div class="flex items-center gap-2.5 min-w-0">
           <div class="status-dot status-dot--${status}"></div>
           <div class="min-w-0">
@@ -226,9 +299,11 @@ function renderServers(servers) {
         </div>
         <span class="status-badge status-badge--${status} shrink-0">${statusLabel(status)}</span>
       </div>
-      <div class="flex items-center gap-3 text-[11px] text-slate-500 mb-3">
+      ${notesHtml}
+      <div class="flex items-center gap-3 text-[11px] text-slate-500 mt-2.5 mb-3">
         <span class="flex items-center gap-1">${svg('user','w-3 h-3')} ${escHtml(server.username)}</span>
         <span class="flex items-center gap-1">${svg('tag','w-3 h-3')} ${escHtml(server.group||'Default')}</span>
+        ${server.added_at ? `<span class="flex items-center gap-1 ml-auto">${svg('calendar','w-3 h-3')} ${escHtml(server.added_at.slice(0,10))}</span>` : ''}
       </div>
       <div class="flex gap-1.5 mb-1.5">
         <button class="card-btn card-btn--primary flex-1 test-btn" data-id="${server.id}">
@@ -344,19 +419,39 @@ async function testConnection(serverId) {
 }
 
 // ─────────────────────────────────────────
+// Test All Servers
+// ─────────────────────────────────────────
+async function testAllServers() {
+  if (!allServers.length) { toast('No servers to test.', 'info'); return; }
+  const btn = $('#test-all-btn');
+  if (btn) { btn.disabled = true; btn.innerHTML = `${svg('loader-2','w-3.5 h-3.5 animate-spin')} Testing…`; lucide.createIcons({ nodes: [btn] }); }
+  const results = await Promise.allSettled(
+    allServers.map(s => apiFetch(`/api/servers/${s.id}/test`, { method: 'POST' }))
+  );
+  const online  = results.filter(r => r.status === 'fulfilled' && r.value.data?.success).length;
+  const offline = results.length - online;
+  toast(`Test complete: ${online} online, ${offline} offline.`, online === results.length ? 'success' : 'info');
+  if (btn) { btn.disabled = false; btn.innerHTML = `${svg('zap','w-3.5 h-3.5')} Test All`; lucide.createIcons({ nodes: [btn] }); }
+  await loadServers();
+}
+
+// ─────────────────────────────────────────
 // Search & filter
 // ─────────────────────────────────────────
 function applyFilters() {
   const q  = $('#server-search').value.toLowerCase();
   const gr = $('#group-filter').value;
   renderServers(allServers.filter(s => {
-    const mq = !q || s.name.toLowerCase().includes(q) || s.host.toLowerCase().includes(q) || (s.group||'').toLowerCase().includes(q);
+    const mq = !q || s.name.toLowerCase().includes(q) || s.host.toLowerCase().includes(q)
+                   || (s.group||'').toLowerCase().includes(q)
+                   || (s.notes||'').toLowerCase().includes(q);
     const mg = !gr || (s.group||'Default') === gr;
     return mq && mg;
   }));
 }
 $('#server-search').addEventListener('input',  applyFilters);
 $('#group-filter').addEventListener('change', applyFilters);
+$('#test-all-btn').addEventListener('click',  testAllServers);
 
 // ─────────────────────────────────────────
 // Add Server modal
@@ -396,6 +491,7 @@ $('#add-server-form').addEventListener('submit', async e => {
   const p  = { name: fd.get('name')?.trim(), host: fd.get('host')?.trim(),
                port: fd.get('port')||'22', username: fd.get('username')?.trim(),
                group: fd.get('group')?.trim()||'Default',
+               notes: fd.get('notes')?.trim()||'',
                password: fd.get('password')?.trim()||'', ssh_key: fd.get('ssh_key')?.trim()||'' };
   if (!p.name||!p.host||!p.username) { showFormError('Please fill in Name, IP Address, and Username.'); return; }
   if (!p.password&&!p.ssh_key) { showFormError('Please enter a password or SSH private key.'); return; }
@@ -1979,4 +2075,7 @@ $('#maint-confirm-proceed').addEventListener('click', async () => {
 // ─────────────────────────────────────────
 // Boot
 // ─────────────────────────────────────────
-document.addEventListener('DOMContentLoaded', () => { loadServers(); });
+document.addEventListener('DOMContentLoaded', async () => {
+  await _initCsrf();   // fetch CSRF token before any state-changing requests
+  loadServers();
+});

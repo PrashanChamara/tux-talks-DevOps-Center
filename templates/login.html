@@ -190,6 +190,11 @@
         const data = await res.json();
         if (data.success) {
           window.location.href = '/';
+        } else if (res.status === 429) {
+          showError(data.message || 'Too many attempts. Please wait before trying again.');
+          btn.disabled = false;
+          btnText.classList.remove('hidden');
+          spinner.classList.add('hidden');
         } else {
           showError(data.message || 'Incorrect password.');
           btn.disabled = false;

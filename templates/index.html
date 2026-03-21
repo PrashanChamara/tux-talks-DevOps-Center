@@ -227,9 +227,9 @@
       </div>
 
       <!-- ── SERVER GRID HEADER ── -->
-      <div class="flex items-center justify-between gap-3">
+      <div class="flex items-center justify-between gap-3 flex-wrap">
         <h2 class="text-sm font-semibold text-white">Your Servers</h2>
-        <div class="flex items-center gap-2">
+        <div class="flex items-center gap-2 flex-wrap">
           <div class="relative">
             <i data-lucide="search" class="absolute left-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-slate-500 pointer-events-none"></i>
             <input id="server-search"
@@ -244,25 +244,58 @@
                    text-xs focus:outline-none focus:border-brand/50 transition-all">
             <option value="">All Groups</option>
           </select>
+          <!-- Test all -->
+          <button id="test-all-btn"
+            class="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/5 hover:bg-white/10
+                   border border-white/10 text-slate-400 hover:text-slate-200 text-xs font-medium transition-all">
+            <i data-lucide="zap" class="w-3.5 h-3.5"></i>
+            Test All
+          </button>
         </div>
       </div>
 
       <!-- ── SERVER CARDS GRID ── -->
       <div id="server-grid" class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-4">
         <!-- empty state -->
-        <div id="empty-state" class="col-span-full flex flex-col items-center justify-center py-20 gap-4 text-center">
-          <div class="w-16 h-16 rounded-2xl bg-white/5 flex items-center justify-center">
-            <i data-lucide="server-off" class="w-8 h-8 text-slate-600"></i>
+        <div id="empty-state" class="col-span-full flex flex-col items-center justify-center py-16 gap-5 text-center">
+          <div class="w-16 h-16 rounded-2xl bg-brand/10 border border-brand/20 flex items-center justify-center">
+            <i data-lucide="server" class="w-8 h-8 text-brand-light/60"></i>
           </div>
           <div>
-            <p class="font-semibold text-slate-300">No servers added yet</p>
-            <p class="text-xs text-slate-600 mt-1">Click "Add Server" to connect your first Linux machine.</p>
+            <p class="font-semibold text-slate-200 text-base">No servers connected yet</p>
+            <p class="text-xs text-slate-500 mt-1.5 max-w-xs leading-relaxed">
+              Connect your first Linux server via SSH. Your credentials are encrypted with AES-256 before storage.
+            </p>
+          </div>
+          <!-- Quick-start checklist -->
+          <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 max-w-xl w-full text-left mt-1">
+            <div class="glass-card rounded-xl p-3.5">
+              <div class="w-7 h-7 rounded-lg bg-brand/15 flex items-center justify-center mb-2">
+                <i data-lucide="key-round" class="w-3.5 h-3.5 text-brand-light"></i>
+              </div>
+              <p class="text-xs font-medium text-slate-300">SSH credentials</p>
+              <p class="text-[11px] text-slate-600 mt-0.5 leading-relaxed">Password or PEM private key — both are supported.</p>
+            </div>
+            <div class="glass-card rounded-xl p-3.5">
+              <div class="w-7 h-7 rounded-lg bg-emerald-500/15 flex items-center justify-center mb-2">
+                <i data-lucide="shield-check" class="w-3.5 h-3.5 text-emerald-400"></i>
+              </div>
+              <p class="text-xs font-medium text-slate-300">Agentless & secure</p>
+              <p class="text-[11px] text-slate-600 mt-0.5 leading-relaxed">No agent installed on your servers. Pure SSH.</p>
+            </div>
+            <div class="glass-card rounded-xl p-3.5">
+              <div class="w-7 h-7 rounded-lg bg-sky-500/15 flex items-center justify-center mb-2">
+                <i data-lucide="layers" class="w-3.5 h-3.5 text-sky-400"></i>
+              </div>
+              <p class="text-xs font-medium text-slate-300">14 built-in tools</p>
+              <p class="text-[11px] text-slate-600 mt-0.5 leading-relaxed">Docker, firewall, backups, deploy, cron & more.</p>
+            </div>
           </div>
           <button id="open-add-modal-empty"
-            class="mt-2 flex items-center gap-2 px-4 py-2 rounded-xl bg-brand hover:bg-brand-dark
-                   text-white text-xs font-medium transition-all shadow-md shadow-brand/30">
+            class="flex items-center gap-2 px-5 py-2.5 rounded-xl bg-brand hover:bg-brand-dark
+                   text-white text-xs font-medium transition-all shadow-lg shadow-brand/30">
             <i data-lucide="plus" class="w-3.5 h-3.5"></i>
-            Add your first server
+            Connect your first server
           </button>
         </div>
       </div>
@@ -351,6 +384,14 @@
             placeholder="-----BEGIN OPENSSH PRIVATE KEY-----&#10;..."
             class="form-input font-mono text-[11px] resize-none"></textarea>
           <p class="text-[10px] text-slate-600 mt-1">Paste your private key content. It is encrypted before storage.</p>
+        </div>
+
+        <!-- Notes -->
+        <div>
+          <label class="form-label">Notes <span class="text-slate-600">(optional)</span></label>
+          <textarea name="notes" rows="2"
+            placeholder="e.g. Primary web server, handles traffic from CDN edge nodes…"
+            class="form-input text-[12px] resize-none"></textarea>
         </div>
 
         <!-- Inline error -->
@@ -1488,6 +1529,44 @@
     </div>
   </div>
 
+
+  <!-- ============================================================
+       SUDO PASSWORD MODAL
+  ============================================================ -->
+  <div id="sudo-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="sudo-modal-title">
+    <div class="modal-box animate-slide-up max-w-sm w-full">
+      <div class="flex items-center gap-3 mb-5">
+        <div class="w-9 h-9 rounded-xl bg-amber-500/15 flex items-center justify-center shrink-0">
+          <svg xmlns="http://www.w3.org/2000/svg" class="w-4 h-4 text-amber-400" viewBox="0 0 24 24"
+            fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
+            <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
+          </svg>
+        </div>
+        <div>
+          <h2 id="sudo-modal-title" class="text-sm font-semibold text-white">Sudo Password Required</h2>
+          <p class="text-xs text-slate-400 mt-0.5">Enter the sudo password for this server to continue.</p>
+        </div>
+      </div>
+      <input id="sudo-pw-input" type="password"
+        class="w-full bg-surface-2 border border-white/10 rounded-xl px-3 py-2.5 text-sm text-slate-200
+               placeholder:text-slate-600 focus:outline-none focus:ring-2 focus:ring-brand/50 mb-4"
+        placeholder="sudo password…" autocomplete="current-password" />
+      <div id="sudo-error-msg" class="hidden text-xs text-red-400 mb-3 -mt-2">Incorrect password — please try again.</div>
+      <div class="flex gap-2 justify-end">
+        <button id="sudo-cancel-btn"
+          class="px-3 py-1.5 text-xs font-medium rounded-lg text-slate-400 hover:text-slate-200
+                 hover:bg-white/8 transition-all">
+          Cancel
+        </button>
+        <button id="sudo-submit-btn"
+          class="px-4 py-1.5 text-xs font-semibold rounded-lg bg-brand text-white
+                 hover:bg-brand-dark transition-all">
+          Authenticate
+        </button>
+      </div>
+    </div>
+  </div>
 
   <!-- ============================================================
        TOAST NOTIFICATION

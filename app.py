@@ -5,11 +5,17 @@ Main Flask application — SSH Manager + Docker + Service Health + Firewall +
 Monitoring + Logs + Backup + Deploy + Cron + Maintenance + Auth
 Hardened: try/finally SSH cleanup, tightened input validation, configurable timeouts.
 """
+import hmac
 import json
+import logging
 import os
 import re
+import secrets
+import shlex
 import time
 import uuid
+from collections import defaultdict
+from datetime import timedelta
 from functools import wraps
 
 import paramiko
@@ -28,9 +34,52 @@ from crypto import encrypt, decrypt
 # ---------------------------------------------------------------------------
 app = Flask(__name__)
 app.secret_key = SECRET_KEY
-socketio = SocketIO(app, async_mode="eventlet", cors_allowed_origins="*")
+app.config.update(
+    PERMANENT_SESSION_LIFETIME=timedelta(hours=8),
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE='Lax',
+    # Set SESSION_COOKIE_SECURE=true in .env when serving over HTTPS
+    SESSION_COOKIE_SECURE=os.environ.get("SESSION_COOKIE_SECURE", "false").lower() == "true",
+)
+
+# Restrict SocketIO to same-origin only (no cross-origin WebSocket)
+socketio = SocketIO(app, async_mode="threading", cors_allowed_origins=[])
 
 os.makedirs(os.path.dirname(SERVERS_FILE), exist_ok=True)
+
+# ---------------------------------------------------------------------------
+# Audit logging  (logs/audit.log — all state-changing operations)
+# ---------------------------------------------------------------------------
+os.makedirs("logs", exist_ok=True)
+_audit_logger = logging.getLogger("tux_audit")
+_audit_handler = logging.FileHandler(os.path.join(os.path.dirname(__file__), "logs", "audit.log"))
+_audit_handler.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
+_audit_logger.addHandler(_audit_handler)
+_audit_logger.setLevel(logging.INFO)
+
+
+def _audit(action: str, server_name: str = "", detail: str = "") -> None:
+    ip = (request.headers.get("X-Forwarded-For") or request.remote_addr or "unknown").split(",")[0].strip()
+    _audit_logger.info(f'ip={ip!r} action={action!r} server={server_name!r} detail={detail!r}')
+
+
+# ---------------------------------------------------------------------------
+# Login rate limiting  (in-memory; resets on restart — acceptable for single-host)
+# ---------------------------------------------------------------------------
+_login_attempts: dict[str, list[float]] = defaultdict(list)
+_RATE_LIMIT_MAX    = 10   # max failed attempts
+_RATE_LIMIT_WINDOW = 300  # 5-minute rolling window
+
+
+def _check_rate_limit(ip: str) -> tuple[bool, int]:
+    """Return (allowed, retry_after_seconds). Records a new attempt on each call."""
+    now = time.time()
+    _login_attempts[ip] = [t for t in _login_attempts[ip] if now - t < _RATE_LIMIT_WINDOW]
+    if len(_login_attempts[ip]) >= _RATE_LIMIT_MAX:
+        retry = int(_RATE_LIMIT_WINDOW - (now - _login_attempts[ip][0]))
+        return False, retry
+    _login_attempts[ip].append(now)
+    return True, 0
 
 
 # ---------------------------------------------------------------------------
@@ -45,6 +94,32 @@ def login_required(f):
             return redirect(url_for("login_page"))
         return f(*args, **kwargs)
     return decorated
+
+
+# ---------------------------------------------------------------------------
+# CSRF protection  (stateless double-submit via session token + request header)
+# ---------------------------------------------------------------------------
+def _get_csrf_token() -> str:
+    """Return (and lazily create) the per-session CSRF token."""
+    if "csrf_token" not in session:
+        session["csrf_token"] = secrets.token_hex(32)
+    return session["csrf_token"]
+
+
+@app.before_request
+def _enforce_csrf():
+    """Validate CSRF token on all state-changing API calls for authenticated sessions."""
+    if request.method not in ("POST", "PUT", "PATCH", "DELETE"):
+        return
+    if not request.path.startswith("/api/"):
+        return
+    if not session.get("authenticated"):
+        return  # unauthenticated requests are blocked by login_required anyway
+    token    = request.headers.get("X-CSRF-Token", "")
+    expected = session.get("csrf_token", "")
+    if not token or not expected or not hmac.compare_digest(token, expected):
+        _audit("CSRF_REJECTED", detail=request.path)
+        return jsonify({"success": False, "message": "Request validation failed."}), 403
 
 
 # ---------------------------------------------------------------------------
@@ -89,6 +164,17 @@ def _ssh_connect(server: dict) -> paramiko.SSHClient:
     return client
 
 
+def _sudo_prefix(pw: str) -> str:
+    """Return a shell snippet that authenticates sudo via stdin (-Sv), or ''.
+
+    Using '&&' means: if the password is wrong the main command is skipped
+    and the caller's 'sudo:' + 'password' detection still fires.
+    """
+    if not pw:
+        return ""
+    return f"echo {shlex.quote(pw)} | sudo -Sv 2>&1 && "
+
+
 def _run_command(server: dict, cmd: str, timeout: int = 15) -> tuple[str, str]:
     """Run a single command; return (stdout, stderr).
 
@@ -119,26 +205,57 @@ def login_page():
 
 @app.route("/login", methods=["POST"])
 def login_submit():
+    ip = (request.headers.get("X-Forwarded-For") or request.remote_addr or "").split(",")[0].strip()
+    allowed, retry_after = _check_rate_limit(ip)
+    if not allowed:
+        _audit("LOGIN_RATE_LIMITED", detail=f"retry_after={retry_after}s")
+        return jsonify({
+            "success": False,
+            "message": f"Too many login attempts. Please wait {retry_after} seconds.",
+        }), 429
+
     data     = request.get_json(force=True) or {}
     password = data.get("password", "")
 
     if not MASTER_PASSWORD_HASH:
         # No password set — allow access but warn
         session["authenticated"] = True
-        return jsonify({"success": True})
+        session.permanent = True
+        csrf = _get_csrf_token()
+        _audit("LOGIN_SUCCESS", detail="no_password_configured")
+        return jsonify({"success": True, "csrf_token": csrf})
 
     if check_password_hash(MASTER_PASSWORD_HASH, password):
         session["authenticated"] = True
         session.permanent = True
-        return jsonify({"success": True})
+        csrf = _get_csrf_token()
+        # Clear failed-attempt counter on success
+        _login_attempts.pop(ip, None)
+        _audit("LOGIN_SUCCESS")
+        return jsonify({"success": True, "csrf_token": csrf})
 
+    _audit("LOGIN_FAILED")
     return jsonify({"success": False, "message": "Incorrect password."}), 401
 
 
 @app.route("/logout", methods=["POST"])
 def logout():
+    _audit("LOGOUT")
     session.clear()
     return jsonify({"success": True})
+
+
+@app.route("/api/csrf-token", methods=["GET"])
+@login_required
+def csrf_token_endpoint():
+    """Return the CSRF token for this session (used by the SPA on page load)."""
+    return jsonify({"token": _get_csrf_token()})
+
+
+@app.route("/health", methods=["GET"])
+def health():
+    """Health-check endpoint for load balancers and uptime monitors."""
+    return jsonify({"status": "ok", "timestamp": time.time()})
 
 
 # ---------------------------------------------------------------------------
@@ -196,22 +313,25 @@ def add_server():
         }), 400
 
     server = {
-        "id":       str(uuid.uuid4()),
-        "name":     data["name"].strip(),
-        "host":     test_server["host"],
-        "port":     test_server["port"],
-        "username": test_server["username"],
-        "password": test_server["password"],
-        "ssh_key":  test_server["ssh_key"],
-        "group":    data.get("group", "Default").strip() or "Default",
-        "status":   "online",
-        "tags":     data.get("tags", []),
+        "id":         str(uuid.uuid4()),
+        "name":       data["name"].strip(),
+        "host":       test_server["host"],
+        "port":       test_server["port"],
+        "username":   test_server["username"],
+        "password":   test_server["password"],
+        "ssh_key":    test_server["ssh_key"],
+        "group":      data.get("group", "Default").strip() or "Default",
+        "notes":      data.get("notes", "").strip()[:500],
+        "status":     "online",
+        "tags":       data.get("tags", []),
+        "added_at":   time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
 
     servers = _load_servers()
     servers.append(server)
     _save_servers(servers)
 
+    _audit("SERVER_ADDED", server["name"], f"host={server['host']}")
     return jsonify({"success": True, "server": _safe_server(server)}), 201
 
 
@@ -219,10 +339,12 @@ def add_server():
 @login_required
 def delete_server(server_id):
     servers = _load_servers()
+    target  = next((s for s in servers if s["id"] == server_id), None)
     updated = [s for s in servers if s["id"] != server_id]
     if len(updated) == len(servers):
         return jsonify({"success": False, "message": "Server not found."}), 404
     _save_servers(updated)
+    _audit("SERVER_DELETED", target.get("name", server_id) if target else server_id)
     return jsonify({"success": True})
 
 
@@ -233,14 +355,16 @@ def update_server(server_id):
     servers = _load_servers()
     for s in servers:
         if s["id"] == server_id:
-            for field in ("name", "host", "port", "username", "group"):
+            for field in ("name", "host", "port", "username", "group", "notes"):
                 if field in data:
-                    s[field] = data[field]
+                    val = data[field]
+                    s[field] = val.strip()[:500] if field == "notes" else val
             if data.get("password"):
                 s["password"] = encrypt(data["password"])
             if data.get("ssh_key"):
                 s["ssh_key"] = encrypt(data["ssh_key"])
             _save_servers(servers)
+            _audit("SERVER_UPDATED", s.get("name", server_id))
             return jsonify({"success": True, "server": _safe_server(s)})
     return jsonify({"success": False, "message": "Server not found."}), 404
 
@@ -555,19 +679,16 @@ def service_action(server_id, service_name):
         return jsonify({"success": False,
                         "message": f"Unknown action '{action}'."}), 400
 
+    sudo_pw = request.headers.get("X-Sudo-Password", "")
     try:
+        prefix = _sudo_prefix(sudo_pw)
         out, err = _run_command(
-            server, f"sudo systemctl {action} {service_name} 2>&1"
+            server, f"{prefix}sudo systemctl {action} {service_name} 2>&1"
         )
         combined = (out + err).lower()
-        if "password" in combined:
-            return jsonify({
-                "success": False,
-                "message": (
-                    f"This user needs passwordless sudo to manage services. "
-                    "Add: `username ALL=(ALL) NOPASSWD: /bin/systemctl` to sudoers."
-                ),
-            })
+        if "password" in combined and "sudo" in combined:
+            return jsonify({"success": False, "sudo_required": True,
+                            "message": "Sudo password required."})
         if "failed" in combined or "error" in combined:
             return jsonify({
                 "success": False,
@@ -666,8 +787,10 @@ def firewall_status(server_id):
     server, _ = _get_server_or_404(server_id)
     if not server:
         return jsonify({"success": False, "message": "Server not found."}), 404
+    sudo_pw = request.headers.get("X-Sudo-Password", "")
     try:
-        out, err = _run_command(server, "sudo ufw status numbered 2>&1")
+        prefix = _sudo_prefix(sudo_pw)
+        out, err = _run_command(server, f"{prefix}sudo ufw status numbered 2>&1")
         combined = (out + err).lower()
         if "command not found" in combined or "not found" in combined:
             return jsonify({
@@ -675,10 +798,8 @@ def firewall_status(server_id):
                 "message": "UFW is not installed on this server. Install it with: sudo apt install ufw",
             })
         if "sudo:" in combined and "password" in combined:
-            return jsonify({
-                "success": False,
-                "message": "This user needs passwordless sudo to manage the firewall.",
-            })
+            return jsonify({"success": False, "sudo_required": True,
+                            "message": "Sudo password required."})
         parsed = _parse_ufw_status(out)
         return jsonify({"success": True, **parsed})
     except Exception:
@@ -694,17 +815,17 @@ def firewall_toggle(server_id):
         return jsonify({"success": False, "message": "Server not found."}), 404
     data   = request.get_json(force=True)
     enable = bool(data.get("enable", True))
+    sudo_pw = request.headers.get("X-Sudo-Password", "")
     try:
+        prefix = _sudo_prefix(sudo_pw)
         if enable:
-            out, err = _run_command(server, "echo 'y' | sudo ufw enable 2>&1")
+            out, err = _run_command(server, f"{prefix}echo 'y' | sudo ufw enable 2>&1")
         else:
-            out, err = _run_command(server, "sudo ufw disable 2>&1")
+            out, err = _run_command(server, f"{prefix}sudo ufw disable 2>&1")
         combined = (out + err).lower()
         if "sudo:" in combined and "password" in combined:
-            return jsonify({
-                "success": False,
-                "message": "Passwordless sudo is required to toggle the firewall.",
-            })
+            return jsonify({"success": False, "sudo_required": True,
+                            "message": "Sudo password required."})
         action = "enabled" if enable else "disabled"
         return jsonify({"success": True, "message": f"Firewall {action} successfully."})
     except Exception:
@@ -736,15 +857,18 @@ def firewall_add_rule(server_id):
         return jsonify({"success": False, "message": "Action must be Allow or Deny."}), 400
 
     rule = f"{port}/{protocol}" if protocol != "any" else port
+    sudo_pw = request.headers.get("X-Sudo-Password", "")
     try:
-        out, err = _run_command(server, f"sudo ufw {action} {rule} 2>&1")
+        prefix = _sudo_prefix(sudo_pw)
+        out, err = _run_command(server, f"{prefix}sudo ufw {action} {rule} 2>&1")
         combined = (out + err).lower()
-        if "password" in combined:
-            return jsonify({"success": False,
-                            "message": "Passwordless sudo is required to manage firewall rules."})
+        if "password" in combined and "sudo" in combined:
+            return jsonify({"success": False, "sudo_required": True,
+                            "message": "Sudo password required."})
         if "error" in combined:
             return jsonify({"success": False,
                             "message": f"UFW reported an error adding the rule: {out or err}"})
+        _audit("FIREWALL_RULE_ADDED", server.get("name", server_id), f"{action.upper()} {rule}")
         return jsonify({"success": True,
                         "message": f"Rule added: {action.upper()} {rule}"})
     except Exception:
@@ -760,15 +884,18 @@ def firewall_delete_rule(server_id, rule_num):
         return jsonify({"success": False, "message": "Server not found."}), 404
     if not (1 <= rule_num <= 9999):
         return jsonify({"success": False, "message": "Invalid rule number."}), 400
+    sudo_pw = request.headers.get("X-Sudo-Password", "")
     try:
-        out, err = _run_command(server, f"echo 'y' | sudo ufw delete {rule_num} 2>&1")
+        prefix = _sudo_prefix(sudo_pw)
+        out, err = _run_command(server, f"{prefix}echo 'y' | sudo ufw delete {rule_num} 2>&1")
         combined = (out + err).lower()
-        if "password" in combined:
-            return jsonify({"success": False,
-                            "message": "Passwordless sudo is required to delete firewall rules."})
+        if "password" in combined and "sudo" in combined:
+            return jsonify({"success": False, "sudo_required": True,
+                            "message": "Sudo password required."})
         if "could not delete" in combined or "invalid rule" in combined:
             return jsonify({"success": False,
                             "message": f"Rule #{rule_num} not found. It may have already been deleted."})
+        _audit("FIREWALL_RULE_DELETED", server.get("name", server_id), f"rule_num={rule_num}")
         return jsonify({"success": True, "message": f"Rule #{rule_num} deleted."})
     except Exception:
         return jsonify({"success": False,
@@ -864,6 +991,7 @@ def system_logs(server_id):
         return jsonify({"success": False, "message": "Server not found."}), 404
 
     source = request.args.get("source", "syslog")
+    sudo_pw = request.headers.get("X-Sudo-Password", "")
     try:
         lines = min(int(request.args.get("lines", 100)), 300)
     except (ValueError, TypeError):
@@ -873,6 +1001,7 @@ def system_logs(server_id):
         return jsonify({"success": False, "message": "Unknown log source."}), 400
 
     log_file = _LOG_SOURCES[source]
+    prefix = _sudo_prefix(sudo_pw)
 
     # Build a fallback chain:
     # 1. Try the standard log file
@@ -880,26 +1009,30 @@ def system_logs(server_id):
     # 3. Fall back to journalctl (systemd-only systems like Fedora)
     if source == "syslog":
         cmd = (
-            f"sudo tail -n {lines} {log_file} 2>/dev/null"
+            f"{prefix}sudo tail -n {lines} {log_file} 2>/dev/null"
             f" || sudo tail -n {lines} /var/log/messages 2>/dev/null"
             f" || sudo journalctl -n {lines} --no-pager 2>/dev/null"
         )
     elif source == "auth":
         cmd = (
-            f"sudo tail -n {lines} {log_file} 2>/dev/null"
+            f"{prefix}sudo tail -n {lines} {log_file} 2>/dev/null"
             f" || sudo tail -n {lines} /var/log/secure 2>/dev/null"
             f" || sudo journalctl -n {lines} --no-pager -u sshd 2>/dev/null"
         )
     elif source == "kern":
         cmd = (
-            f"sudo tail -n {lines} {log_file} 2>/dev/null"
+            f"{prefix}sudo tail -n {lines} {log_file} 2>/dev/null"
             f" || sudo journalctl -n {lines} --no-pager -k 2>/dev/null"
         )
     else:
-        cmd = f"sudo tail -n {lines} {log_file} 2>/dev/null"
+        cmd = f"{prefix}sudo tail -n {lines} {log_file} 2>/dev/null"
 
     try:
         out, err = _run_command(server, cmd)
+        combined = (out + err).lower()
+        if "sudo:" in combined and "password" in combined:
+            return jsonify({"success": False, "sudo_required": True,
+                            "message": "Sudo password required."})
         if not out:
             return jsonify({
                 "success": False,
@@ -1113,6 +1246,8 @@ def deploy(server_id):
         out, err = _run_command(server, cmd, timeout=180)
         lines   = (out or err or "No output.").splitlines()
         success = "--- DEPLOY COMPLETE ---" in out
+        if success:
+            _audit("DEPLOY_SUCCESS", server.get("name", server_id), f"url={repo_url} dir={target_dir}")
         return jsonify({
             "success": success,
             "output":  lines,
@@ -1302,10 +1437,12 @@ def maintenance_run_updates(server_id):
     server, _ = _get_server_or_404(server_id)
     if not server:
         return jsonify({"success": False, "message": "Server not found."}), 404
+    sudo_pw = request.headers.get("X-Sudo-Password", "")
     try:
+        prefix = _sudo_prefix(sudo_pw)
         # Try apt security updates first, fall back to full dnf upgrade
         cmd = (
-            "sudo DEBIAN_FRONTEND=noninteractive apt-get upgrade -y "
+            f"{prefix}sudo DEBIAN_FRONTEND=noninteractive apt-get upgrade -y "
             "-o Dpkg::Options::='--force-confdef' "
             "-o Dpkg::Options::='--force-confold' 2>&1 | tail -20 "
             "|| sudo dnf upgrade -y 2>&1 | tail -20"
@@ -1313,10 +1450,8 @@ def maintenance_run_updates(server_id):
         out, err = _run_command(server, cmd, timeout=300)
         combined = (out + err).lower()
         if "password" in combined and "sudo:" in combined:
-            return jsonify({
-                "success": False,
-                "message": "Passwordless sudo is required to run updates.",
-            })
+            return jsonify({"success": False, "sudo_required": True,
+                            "message": "Sudo password required."})
         lines = (out or err or "No output.").splitlines()
         return jsonify({
             "success": True,
@@ -1334,9 +1469,14 @@ def maintenance_ssl(server_id):
     server, _ = _get_server_or_404(server_id)
     if not server:
         return jsonify({"success": False, "message": "Server not found."}), 404
+    sudo_pw = request.headers.get("X-Sudo-Password", "")
     try:
-        out, err = _run_command(server, "sudo certbot certificates 2>&1", timeout=30)
+        prefix = _sudo_prefix(sudo_pw)
+        out, err = _run_command(server, f"{prefix}sudo certbot certificates 2>&1", timeout=30)
         combined = (out + err).lower()
+        if "sudo:" in combined and "password" in combined:
+            return jsonify({"success": False, "sudo_required": True,
+                            "message": "Sudo password required."})
         if "command not found" in combined or "not found" in combined:
             return jsonify({
                 "success": False,
@@ -1379,12 +1519,14 @@ def maintenance_ssl_renew(server_id):
     server, _ = _get_server_or_404(server_id)
     if not server:
         return jsonify({"success": False, "message": "Server not found."}), 404
+    sudo_pw = request.headers.get("X-Sudo-Password", "")
     try:
-        out, err = _run_command(server, "sudo certbot renew 2>&1", timeout=120)
+        prefix = _sudo_prefix(sudo_pw)
+        out, err = _run_command(server, f"{prefix}sudo certbot renew 2>&1", timeout=120)
         combined = (out + err).lower()
         if "password" in combined and "sudo:" in combined:
-            return jsonify({"success": False,
-                            "message": "Passwordless sudo is required to renew certificates."})
+            return jsonify({"success": False, "sudo_required": True,
+                            "message": "Sudo password required."})
         lines = (out or err or "No output.").splitlines()
         success = "no renewals were necessary" in combined or "congratulations" in combined or "renewed" in combined
         return jsonify({"success": True, "output": lines,
@@ -1403,21 +1545,24 @@ def maintenance_cleanup(server_id):
 
     body   = request.get_json(force=True) or {}
     action = body.get("action", "")
+    sudo_pw = request.headers.get("X-Sudo-Password", "")
 
+    if action not in ("docker", "system", "logs"):
+        return jsonify({"success": False, "message": "Unknown cleanup action."}), 400
+
+    prefix = _sudo_prefix(sudo_pw)
     cmds = {
         "docker": "docker system prune -f 2>&1",
-        "system": "sudo apt-get autoremove -y 2>&1 && sudo apt-get clean 2>&1 || sudo dnf autoremove -y 2>&1",
-        "logs":   "sudo journalctl --vacuum-time=7d 2>&1",
+        "system": f"{prefix}sudo apt-get autoremove -y 2>&1 && sudo apt-get clean 2>&1 || sudo dnf autoremove -y 2>&1",
+        "logs":   f"{prefix}sudo journalctl --vacuum-time=7d 2>&1",
     }
-    if action not in cmds:
-        return jsonify({"success": False, "message": "Unknown cleanup action."}), 400
 
     try:
         out, err = _run_command(server, cmds[action], timeout=120)
         combined = (out + err).lower()
         if "password" in combined and "sudo:" in combined:
-            return jsonify({"success": False,
-                            "message": "Passwordless sudo is required for system cleanup."})
+            return jsonify({"success": False, "sudo_required": True,
+                            "message": "Sudo password required."})
         lines = (out or err or "Nothing to clean.").splitlines()
         return jsonify({"success": True, "output": lines, "message": "Cleanup complete."})
     except Exception:
@@ -1480,13 +1625,18 @@ def maintenance_delete_ssh_key(server_id, key_idx):
         if key_idx >= len(key_lines):
             return jsonify({"success": False, "message": "Key index out of range."}), 400
 
-        # The line in the original file to remove
+        # Use grep -vxF (fixed-string, full-line match) — avoids all sed/regex injection.
+        # Write to a temp file first, then atomically replace, to avoid truncation bugs.
         orig_line = key_lines[key_idx][1]
-        # Escape for sed: quote the line literally using a python-level replace
-        safe_line = orig_line.replace("\\", "\\\\").replace("/", "\\/").replace("&", "\\&")
-        cmd = f"sed -i '/^{safe_line}$/d' ~/.ssh/authorized_keys && echo 'DONE'"
+        safe_line = shlex.quote(orig_line)
+        cmd = (
+            f"grep -vxF {safe_line} ~/.ssh/authorized_keys > ~/.ssh/authorized_keys.tmp"
+            f" && mv ~/.ssh/authorized_keys.tmp ~/.ssh/authorized_keys"
+            f" && echo 'DONE'"
+        )
         run_out, run_err = _run_command(server, cmd)
         if "DONE" in run_out:
+            _audit("SSH_KEY_REVOKED", server.get("name", ""), f"key_idx={key_idx}")
             return jsonify({"success": True, "message": "SSH key revoked."})
         return jsonify({"success": False, "message": run_out or run_err or "Delete failed."})
     except Exception:
@@ -1497,4 +1647,6 @@ def maintenance_delete_ssh_key(server_id, key_idx):
 # Main
 # ---------------------------------------------------------------------------
 if __name__ == "__main__":
-    socketio.run(app, host="0.0.0.0", port=5000, debug=True)
+    debug_mode = os.environ.get("FLASK_DEBUG", "false").lower() == "true"
+    port       = int(os.environ.get("PORT", 5000))
+    socketio.run(app, host="0.0.0.0", port=port, debug=debug_mode)
